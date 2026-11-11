@@ -230,6 +230,21 @@
           // of waiting for the next watcher tick.
           await syncSelection()
 
+          // One in-memory round for "which channels did the user switch off":
+          // `provider.status` reports `closed: true` when every model of a
+          // channel is disabled (that is the pack's own "Turned off" state).
+          // Such a channel has nothing left to spend credits on, so its row is
+          // dropped by `buildPayload`. A pack too old to answer just means no
+          // rows are dropped for `closed` this round — strictly better than
+          // hiding channels we cannot actually verify.
+          let statuses = {}
+          try {
+            const value = await rpc('provider.status', { providers: PROVIDERS.map(p => p.id) })
+            statuses = value?.statuses ?? {}
+          } catch {
+            /* no provider.status: `closed` stays unknown, nothing hidden for it */
+          }
+
           // Sequential: channel-pack queries upstream once per account, and firing
           // 13 providers at the same time is exactly what trips rate limits.
           for (const provider of PROVIDERS) {
@@ -243,6 +258,7 @@
                 next[provider.id] = { state: 'empty' }
                 continue
               }
+              const closed = statuses[provider.id]?.closed === true
               let sum = 0
               let counted = 0
               let failure = null
@@ -259,8 +275,8 @@
                 counted += 1
               }
               next[provider.id] = counted === 0
-                ? { state: 'error', error: failure ?? '未返回余额' }
-                : { state: 'ok', sum, counted, total: accounts.length, error: failure }
+                ? { state: 'error', error: failure ?? '未返回余额', closed }
+                : { state: 'ok', sum, counted, total: accounts.length, error: failure, closed }
             } catch (error) {
               const message = String(error?.message ?? error)
               // The pack answers "不支持此渠道。" / "unsupported provider: x" for
@@ -320,10 +336,24 @@
 
         /** Shape the wire payload the desktop window consumes. */
         const buildPayload = (next, selection, fatal, at) => {
-          // Channels the pack no longer serves are not dead rows to display — they
-          // leave the capsule entirely, so the headline, the list, and the active
-          // badge all agree with what Our Free Model actually offers.
-          const visible = PROVIDERS.filter(provider => next[provider.id]?.state !== 'unsupported')
+          // Rows that cannot do anything for the user leave the capsule entirely,
+          // so the headline, the list, and the active badge all agree with what is
+          // actually usable — not just the channels the pack no longer serves:
+          // - `unsupported`: the pack dropped the channel;
+          // - `empty`: no account configured (未登录) — the row could only read so;
+          // - `ok` with a balance of exactly 0: nothing left to spend;
+          // - `closed`: every model of the channel is turned off (provider.status),
+          //   the pack's own "Turned off" state.
+          // A row that merely failed to read (error) stays: it is worth nagging
+          // about, and hiding it would make a credential problem look like a
+          // channel that was never there.
+          const visible = PROVIDERS.filter(provider => {
+            const row = next[provider.id]
+            if (row?.state === 'unsupported' || row?.state === 'empty') return false
+            if (row?.state === 'ok' && row.sum === 0) return false
+            if (row?.closed === true) return false
+            return true
+          })
           
           // Calculate total for fallback when no active provider
           const creditSumAll = visible.reduce((sum, provider) => {
