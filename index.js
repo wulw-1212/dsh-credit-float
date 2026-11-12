@@ -150,12 +150,26 @@ export function apply(ctx) {
     // The helper must run as a real Electron app, not as bare Node.
     delete env.ELECTRON_RUN_AS_NODE
 
-    const proc = spawn(electron, [HELPER_MAIN], {
-      cwd: HELPER_DIR,
-      env,
-      stdio: ['ignore', 'pipe', 'pipe'],
-      windowsHide: true,
-    })
+    let proc
+    try {
+      proc = spawn(electron, [HELPER_MAIN], {
+        cwd: HELPER_DIR,
+        env,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+      })
+    } catch (error) {
+      // On Windows `spawn` can also throw *synchronously* (uv reports
+      // `UNKNOWN` when CreateProcess fails outright — a binary being
+      // replaced mid-update, a transient lock, a malformed inherited env
+      // entry). Left uncaught, that throw kills the whole plugin fiber and
+      // the page shows "Problem: spawn UNKNOWN" forever: the retry path
+      // below never even runs, because `apply()` is dead. Treat it exactly
+      // like the async `error` event: warn, and re-resolve Electron later.
+      ctx.logger?.warn?.(`dsh-credit-float: 桌面胶囊 spawn 失败（同步）：${error?.message ?? error}`)
+      retryResolve()
+      return
+    }
     child = proc
 
     proc.stdout?.on?.('data', chunk => {
