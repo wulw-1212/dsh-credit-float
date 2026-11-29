@@ -82,9 +82,39 @@ ipcRenderer.on('dcf:skills-progress', (_event, payload) => {
   }
 })
 
+// Edge auto-hide: the main process owns the dock geometry (it owns the window
+// rect); the renderer only draws the parked state and reports hover in/out.
+let initialDock = null
+const dockListeners = new Set()
+
+ipcRenderer.on('dcf:dock', (_event, payload) => {
+  initialDock = payload
+  for (const listener of dockListeners) {
+    try {
+      listener(payload)
+    } catch (error) {
+      console.error('[dcf-desktop] 应用贴边状态失败:', error)
+    }
+  }
+})
+
 contextBridge.exposeInMainWorld('dcfDesktop', {
   get initial() {
     return initialState
+  },
+  get initialDock() {
+    return initialDock
+  },
+  onDock(listener) {
+    if (typeof listener !== 'function') return () => {}
+    dockListeners.add(listener)
+    if (initialDock !== null) listener(initialDock)
+    return () => dockListeners.delete(listener)
+  },
+  // True while the pointer is anywhere over the window — including the sliver
+  // the parked state leaves on screen, which is what summons it back.
+  reportHover(inside) {
+    ipcRenderer.send('dcf:dock-hover', inside === true)
   },
   get initialTheme() {
     return initialTheme

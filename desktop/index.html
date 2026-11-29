@@ -111,6 +111,38 @@
     box-shadow: var(--shadow-cap); white-space: nowrap;
   }
   #cap.hidden { display: none; }
+  /* ── edge auto-hide ──
+   * A parked window is the *same* window slid mostly off-screen; only a ~22px
+   * strip stays on screen as a tab. The size never changes during a slide (the
+   * rects are derived *from* it), so every cue here is paint-only — position,
+   * opacity, alignment. Nothing may alter the box `report()` measures, or a
+   * refresh would resize the window and fight the animation.
+   *
+   * Sliding *in* from the left moves the window left, so what stays on screen is
+   * the window's right edge — the pill's tail; a right dock leaves its leading
+   * cap, the status dot. Either way the tab is a clean rounded end, never a cut
+   * digit. */
+  body.docked #cap { position: relative; }
+  /* The tab grip: a short bar inside the 4px shadow gutter, flush with the screen
+     edge. It reads as "there is something here" without touching any text. */
+  body.docked #cap::after {
+    content: '';
+    position: absolute; top: 50%; height: 60%; width: 3px;
+    border-radius: 2px; background: var(--muted);
+    transform: translateY(-50%);
+    opacity: 0; pointer-events: none;
+    transition: opacity 0.15s ease;
+  }
+  body.docked[data-dock-edge="left"] #cap::after { right: -4px; }
+  body.docked[data-dock-edge="right"] #cap::after { left: -4px; }
+  body.docked-hidden #cap::after { opacity: 1; }
+  /* Slid away, the strip can end mid-glyph — so the headline and the model badge
+     fade and the tab is just its cap, its grip, and the status dot. The skill
+     reminder is deliberately *not* faded: a parked capsule must not swallow the
+     one thing that asks for attention. */
+  body.docked-hidden #capText,
+  body.docked-hidden #capBadge { opacity: 0; }
+  #capText, #capBadge { transition: opacity 0.12s ease; }
   .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); flex: none; }
   .dot.warn { background: var(--warn); }
   .dot.bad { background: var(--bad); }
@@ -678,6 +710,28 @@
   }
   if (window.dcfDesktop?.initialManualSize) applyManualSize(window.dcfDesktop.initialManualSize)
   window.dcfDesktop?.onManualSize(applyManualSize)
+
+  /**
+   * Edge auto-hide, as reported by the main process (it owns the geometry).
+   *
+   * The renderer only paints the cue: a parked window is the same window slid
+   * mostly off-screen, so nothing here moves or resizes anything. `docked-hidden`
+   * marks the collapsed-at-the-edge state, where the pill is just a tab.
+   */
+  function applyDock(payload) {
+    const edge = payload?.edge ?? null
+    document.body.classList.toggle('docked', edge !== null)
+    document.body.classList.toggle('docked-hidden', edge !== null && payload?.shown !== true)
+    if (edge === null) delete document.body.dataset.dockEdge
+    else document.body.dataset.dockEdge = edge
+  }
+  if (window.dcfDesktop?.initialDock) applyDock(window.dcfDesktop.initialDock)
+  window.dcfDesktop?.onDock(applyDock)
+
+  // The window *is* the hit area: its visible sliver is the tab, so plain
+  // enter/leave on the document answers "has the pointer found it".
+  document.documentElement.addEventListener('mouseenter', () => window.dcfDesktop?.reportHover(true))
+  document.documentElement.addEventListener('mouseleave', () => window.dcfDesktop?.reportHover(false))
 
   fitButton.addEventListener('click', event => {
     event.stopPropagation()

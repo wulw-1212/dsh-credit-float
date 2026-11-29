@@ -39,6 +39,30 @@ const PANEL_MIN = { width: 272, height: 200 }
  */
 const PANEL_MAX = { width: 960, height: 1400 }
 
+/**
+ * Edge auto-hide. Dragging the capsule close to a screen side parks it there with
+ * only `DOCK_PEEK` pixels on screen — a tab you can hover to slide the whole
+ * window back out. Leaving the tab slides it away again.
+ *
+ * Tunable per machine (`DCF_DOCK_PEEK` / `DCF_DOCK_TRIGGER` / `DCF_DOCK_MS`)
+ * because 22px is a guess about how much of a pill reads as "a handle" at a given
+ * font size and display scale; the shape of the behaviour is not.
+ */
+function envInt(name, fallback, min) {
+  const value = Number(process.env[name])
+  return Number.isFinite(value) && value >= min ? Math.round(value) : fallback
+}
+
+/** Pixels left on screen. Must stay above the pill's own rounded cap (~16px). */
+const DOCK_PEEK = envInt('DCF_DOCK_PEEK', 22, 12)
+/** How close to the edge a drop has to be to count as "dragged to the edge". */
+const DOCK_TRIGGER = envInt('DCF_DOCK_TRIGGER', 26, 4)
+const DOCK_ANIM_MS = envInt('DCF_DOCK_MS', 170, 0)
+/** How long the hand must be off the tab before it slides away. */
+const DOCK_HIDE_MS = envInt('DCF_DOCK_HIDE_MS', 600, 150)
+/** Slower re-check while the cursor is provably still sitting on the tab. */
+const DOCK_HIDE_POLL_MS = DOCK_HIDE_MS + 100
+
 function clamp(value, min, max) {
   return Math.min(Math.max(value, min), max)
 }
@@ -63,7 +87,253 @@ let collapsed = { width: 150, height: 34 }
 let manualPanel = null
 
 /** Everything we remember between runs; `panel` is null until the user drags. */
-const savedState = { x: 0, y: 0, panel: null }
+const savedState = { x: 0, y: 0, panel: null, dockEdge: null }
+
+// ── edge auto-hide ───────────────────────────────────────────────────────────
+/**
+ * A window parked on a screen edge. `null` means it sits freely on the desktop.
+ *
+ * All the geometry lives here rather than in the renderer because this process
+ * owns the window rect (see `appliedBounds`): the tab is not a smaller window, it
+ * is the *same* window slid mostly off-screen. Keeping the size constant while it
+ * slides is what stops the hover in/out from fighting the content measurement in
+ * `dcf:resize` — the window never changes size, only its origin moves.
+ */
+let dock = null
+/** Pending "slide back away" timer; cleared whenever the pointer comes back. */
+let dockHideTimer = null
+/** The in-flight slide animation interval, if any. */
+let dockSlideTimer = null
+/** Whether the pointer is currently over the window (reported by the renderer). */
+let dockHovered = false
+
+/**
+ * The two rects a docked window can occupy, both the same size.
+ *
+ * `out` is the resting, fully-visible position snapped flush to the edge;
+ * `hidden` pushes it inboard by all but `DOCK_PEEK`. Note which slice stays on
+ * screen: docking left moves the window left, so the *right* cap of the pill is
+ * what remains visible — a tab flush with the screen edge, never a cut-off glyph.
+ */
+function dockRectsFor(edge, x, y, width, height) {
+  // The display under the *window*, not the primary: the parked edge belongs to
+  // whichever screen the capsule sits on. Before the window exists (startup
+  // restore) the requested rect itself picks the display.
+  const area = win !== null && win !== undefined && !win.isDestroyed()
+    ? screen.getDisplayMatching(win.getBounds()).workArea
+    : screen.getDisplayMatching({ x, y, width, height }).workArea
+  // Keep the window inside the work area across the axis it slides along, so a
+  // panel taller than the screen still has its tab reachable from the edge.
+  const clampedY = clamp(Math.round(y), area.y, Math.max(area.y, area.y + area.height - height))
+  if (edge === 'left') {
+    const out = { x: area.x, y: clampedY, width, height }
+    return { out, hidden: { ...out, x: out.x - (width - DOCK_PEEK) } }
+  }
+  const out = { x: area.x + area.width - width, y: clampedY, width, height }
+  return { out, hidden: { ...out, x: out.x + (width - DOCK_PEEK) } }
+}
+
+/**
+ * Which side is this rect close enough to dock on? Nearest wins.
+ *
+ * Only left and right dock. A top/bottom park would cut the capsule *horizontally*
+ * — half a digit is worse than a tail — while a side park only ever shows the
+ * capsule's rounded end, which reads as a handle.
+ */
+function deriveDockEdge(x, y, width, height) {
+  const area = screen.getDisplayMatching({ x, y, width, height }).workArea
+  const left = x - area.x
+  const right = area.x + area.width - (x + width)
+  if (left > DOCK_TRIGGER && right > DOCK_TRIGGER) return null
+  return left <= right ? 'left' : 'right'
+}
+
+/** The rect the dock should be using for the current size and visibility. */
+function dockTarget() {
+  if (dock === null || win === null || win.isDestroyed()) return null
+  const size = appliedBounds ?? (() => {
+    const [width, height] = win.getSize()
+    return { width, height }
+  })()
+  const rects = dockRectsFor(dock.edge, savedState.x, savedState.y, size.width, size.height)
+  dock.out = rects.out
+  dock.hidden = rects.hidden
+  return dock.shown ? rects.out : rects.hidden
+}
+
+function stopDockSlide() {
+  if (dockSlideTimer !== null) {
+    clearInterval(dockSlideTimer)
+    dockSlideTimer = null
+  }
+}
+
+function clearDockHideTimer() {
+  if (dockHideTimer !== null) {
+    clearTimeout(dockHideTimer)
+    dockHideTimer = null
+  }
+}
+
+/**
+ * Move the docked window to its shown/hidden rect, optionally in a short slide.
+ *
+ * Steps go through `applyWindowBounds` with the recorded size rather than
+ * `setPosition`: at a fractional scale `setPosition` silently changes the height
+ * by a pixel per call, which a 10-step animation would multiply tenfold.
+ */
+function applyDock(show, animate = true) {
+  if (dock === null || win === null || win.isDestroyed()) return
+  // Already there: re-sending the state and re-setting the bounds would be noise
+  // (the two hide paths — the renderer's leave report and the cursor watch — can
+  // both decide the same thing).
+  if (dock.shown === show && appliedBounds !== null) {
+    const same = dockTarget()
+    if (same !== null && same.x === appliedBounds.x && same.y === appliedBounds.y) return
+  }
+  dock.shown = show
+  sendDock()
+  const target = dockTarget()
+  if (target === null) return
+  stopDockSlide()
+  const from = appliedBounds
+  const distance = from === null ? 0 : Math.abs(target.x - from.x) + Math.abs(target.y - from.y)
+  // A zero duration means "no animation", not "four 16ms steps".
+  if (!animate || distance < 2 || DOCK_ANIM_MS < 16) {
+    applyWindowBounds(target)
+    return
+  }
+  const dx = target.x - from.x
+  const dy = target.y - from.y
+  const steps = Math.max(4, Math.round(DOCK_ANIM_MS / 16))
+  let i = 0
+  dockSlideTimer = setInterval(() => {
+    i += 1
+    if (i >= steps) {
+      stopDockSlide()
+      applyWindowBounds(target)
+      return
+    }
+    // Ease-out: leaves fast (it answers the hover) and settles softly.
+    const t = 1 - (1 - i / steps) ** 3
+    applyWindowBounds({
+      x: Math.round(from.x + dx * t),
+      y: Math.round(from.y + dy * t),
+      width: target.width,
+      height: target.height,
+    })
+  }, 16)
+  dockSlideTimer.unref?.()
+}
+
+/** Re-derive the dock rects after the *size* changed, keeping shown/hidden state. */
+function resyncDock() {
+  if (dock === null || win === null || win.isDestroyed()) return
+  // Mid-gesture the pointer owns the rect: snapping flush here would yank the
+  // window out from under a drag. The gesture's own `*-end` handler re-fits.
+  if (dragOrigin !== null || resizeOrigin !== null) return
+  stopDockSlide()
+  const target = dockTarget()
+  if (target !== null) applyWindowBounds(target)
+}
+
+/**
+ * Re-decide the dock after the window was moved or resized.
+ *
+ * `x, y` is where the drag left it. Parking on an edge rewrites `savedState` to
+ * that edge's *resting* rect, not the half-off-screen one: the hidden offset
+ * depends on the window size, and a stored off-screen origin would survive into a
+ * build where the tab is no longer derived from it.
+ */
+function refitDock(x, y) {
+  if (win === null || win.isDestroyed()) return
+  const size = appliedBounds ?? { width: win.getSize()[0], height: win.getSize()[1] }
+  const edge = deriveDockEdge(x, y, size.width, size.height)
+  if (edge === null) {
+    savedState.x = Math.round(x)
+    savedState.y = Math.round(y)
+    if (dock !== null) {
+      stopDockSlide()
+      clearDockHideTimer()
+      dock = null
+      saveStateFile()
+      sendDock()
+    } else {
+      saveStateFile()
+    }
+    return
+  }
+  const rects = dockRectsFor(edge, x, y, size.width, size.height)
+  savedState.x = rects.out.x
+  savedState.y = rects.out.y
+  dock = { edge, shown: true, out: rects.out, hidden: rects.hidden }
+  saveStateFile()
+  sendDock()
+  applyDock(true, false)
+  // Dropping the window at the edge should look like it stuck there, then get out
+  // of the way once the hand leaves. A deliberate drop gets a slightly longer
+  // settle than a plain hover-leave: the user was just looking at where it landed.
+  scheduleDockHide(DOCK_HIDE_MS + 200)
+}
+
+/**
+ * Is the real cursor inside the window right now?
+ *
+ * The renderer's `mouseleave` is not trustworthy for this: when the window slides
+ * *out from under a still pointer* nothing moves, so no leave event is ever
+ * delivered and a hover flag would stay stuck true — which reads as "auto-hide
+ * stopped working". The OS cursor position is authoritative and costs one call.
+ * Only used while docked, so a host without `screen.getCursorScreenPoint` just
+ * falls back to the reported flag.
+ */
+function cursorInWindow() {
+  const rect = appliedBounds
+  if (rect === null || win === null || win.isDestroyed()) return dockHovered
+  let point
+  try {
+    point = screen.getCursorScreenPoint()
+  } catch {
+    return dockHovered
+  }
+  return (
+    point.x >= rect.x - 2 &&
+    point.x <= rect.x + rect.width + 2 &&
+    point.y >= rect.y - 2 &&
+    point.y <= rect.y + rect.height + 2
+  )
+}
+
+/** Slide the tab away once the hand has left, unless something needs it visible. */
+function scheduleDockHide(delay = DOCK_HIDE_MS) {
+  if (dock === null || !dock.shown) return
+  clearDockHideTimer()
+  dockHideTimer = setTimeout(() => {
+    dockHideTimer = null
+    if (dock === null) return
+    // The panel is the one thing that must not vanish under the reader.
+    if (rendererExpanded || dragOrigin !== null || resizeOrigin !== null) return
+    // The cursor position is the authority, not the renderer's flag: when the
+    // window slides *out from under a still pointer* no mouse message is
+    // generated, so `mouseleave` never arrives and a reported flag would stay
+    // stuck true — which reads as "auto-hide stopped working" forever, because
+    // nothing else re-arms this timer. So re-check on a slower cadence while the
+    // hand is genuinely still on the tab, instead of giving up on it.
+    if (cursorInWindow()) {
+      scheduleDockHide(DOCK_HIDE_POLL_MS)
+      return
+    }
+    applyDock(false)
+  }, delay)
+  dockHideTimer.unref?.()
+}
+
+/** Tell the renderer what to draw for the tab (and that hover must be reported). */
+function sendDock() {
+  if (win === null || win.isDestroyed()) return
+  win.webContents.send('dcf:dock', dock === null
+    ? { edge: null }
+    : { edge: dock.edge, peek: DOCK_PEEK, shown: dock.shown })
+}
 
 /** Outer-window clamp for a manually sized panel (gutter included). */
 function panelBounds(size) {
@@ -261,7 +531,20 @@ function readPosition() {
     if (Number.isFinite(raw?.x) && Number.isFinite(raw?.y)) {
       savedState.x = raw.x
       savedState.y = raw.y
-      if (isOnSomeDisplay(raw.x, raw.y)) return { x: raw.x, y: raw.y }
+      if (isOnSomeDisplay(raw.x, raw.y)) {
+        // Restore the parked state only with a position that is actually near an
+        // edge: after a monitor change the remembered flush coordinate can name a
+        // spot in the middle of the new screen, and silently re-docking there
+        // would read as "the capsule moved itself". Measured against the *panel*
+        // size when there is one — a flush rect only looks far from the edge if
+        // the window has since been dragged wider.
+        const edge = ['left', 'right'].includes(raw.dockEdge) ? raw.dockEdge : null
+        const size = savedState.panel ?? collapsed
+        savedState.dockEdge = edge && deriveDockEdge(raw.x, raw.y, size.width, size.height) === edge
+          ? edge
+          : null
+        return { x: raw.x, y: raw.y }
+      }
       console.warn('[dcf-desktop] 已保存的窗口位置不在任何显示器的工作区内，回到默认位置')
     }
   } catch {
@@ -284,6 +567,10 @@ function saveStateFile() {
       x: savedState.x,
       y: savedState.y,
       panel: manualPanel === null ? null : { width: manualPanel.width, height: manualPanel.height },
+      // The edge itself, not the offsets: the slide rects are re-derived from the
+      // current size on every launch, so a build with a different peek depth or a
+      // dragged-in panel cannot strand the window off-screen.
+      dockEdge: dock === null ? null : dock.edge,
     }), 'utf8')
   } catch (error) {
     console.warn('[dcf-desktop] 保存窗口状态失败:', error.message)
@@ -295,9 +582,21 @@ function createWindow() {
   // Logged so "capsule missing" reports can be told apart from a stale
   // off-screen saved position without attaching a debugger.
   console.log(`[dcf-desktop] 窗口位置: (${position.x}, ${position.y})`)
+  // A parked window comes back parked: created directly at the hidden rect so no
+  // slide is needed (and nothing can flash fully-visible then duck away). The
+  // flush axis is re-snapped for *this* size; the state file only stores the edge.
+  let startX = position.x
+  let startY = position.y
+  if (savedState.dockEdge !== null) {
+    const rects = dockRectsFor(savedState.dockEdge, position.x, position.y, collapsed.width, collapsed.height)
+    dock = { edge: savedState.dockEdge, shown: false, out: rects.out, hidden: rects.hidden }
+    startX = rects.hidden.x
+    startY = rects.hidden.y
+    console.log(`[dcf-desktop] 已贴边恢复: ${savedState.dockEdge}`)
+  }
   win = new BrowserWindow({
-    x: position.x,
-    y: position.y,
+    x: startX,
+    y: startY,
     width: collapsed.width,
     height: collapsed.height,
     frame: false,
@@ -329,8 +628,8 @@ function createWindow() {
   // The window is created at the collapsed size, so this is what we asked for until
   // the first measurement or gesture says otherwise.
   appliedBounds = {
-    x: Math.round(position.x),
-    y: Math.round(position.y),
+    x: Math.round(startX),
+    y: Math.round(startY),
     width: collapsed.width,
     height: collapsed.height,
   }
@@ -338,17 +637,32 @@ function createWindow() {
   win.loadFile(path.join(__dirname, 'index.html'))
   // A size restored from the state file must reach the renderer before its first
   // frame, otherwise the panel measures itself as content-sized for one round trip
-  // and the window briefly snaps to the wrong size.
-  win.webContents.once('did-finish-load', () => sendManualSize())
+  // and the window briefly snaps to the wrong size. Same for the dock state: the
+  // tab styling must be on the very first painted frame, and a `webContents.send`
+  // before the page exists is simply dropped.
+  win.webContents.once('did-finish-load', () => {
+    sendManualSize()
+    if (dock !== null) {
+      dock.shown = false
+      sendDock()
+    }
+  })
   win.once('ready-to-show', () => win.showInactive())
   win.on('moved', () => {
     if (win === null || win.isDestroyed()) return
+    // While parked, every move is our own slide or a gesture we already persist at
+    // its end — writing the state file once per animation frame is pure noise, and
+    // saving a transient off-screen origin is exactly what the flush snap exists to
+    // prevent. The drag/resize `*-end` handlers own persistence in this state.
+    if (dock !== null) return
     const [x, y] = win.getPosition()
     savePosition(x, y)
   })
   win.on('closed', () => {
     win = null
     appliedBounds = null
+    stopDockSlide()
+    clearDockHideTimer()
   })
 }
 
@@ -652,6 +966,9 @@ function resize(width, height) {
   }
   const [x, y] = win.getPosition()
   applyWindowBounds({ x, y, width: roundedWidth, height: roundedHeight })
+  // A size change moves the hidden offset (it is `size - DOCK_PEEK`), so the flush
+  // resting rect is no longer right. Re-derive it rather than let the tab drift.
+  resyncDock()
 }
 
 /**
@@ -716,6 +1033,10 @@ ipcMain.on('dcf:resize-reset', () => {
 let resizeOrigin = null
 ipcMain.on('dcf:resize-start', () => {
   if (win === null || win.isDestroyed()) return
+  // Same gesture-ownership rule as the move: no slide or deferred hide may
+  // touch the rect while the pointer is resizing.
+  clearDockHideTimer()
+  stopDockSlide()
   const [x, y] = win.getPosition()
   const [width, height] = win.getSize()
   resizeOrigin = { x, y, width, height }
@@ -743,6 +1064,9 @@ ipcMain.on('dcf:resize-end', () => {
   savedState.y = Math.round(y)
   savedState.panel = { ...manualPanel }
   saveStateFile()
+  // The size change moves the flush/hidden rects (`size - DOCK_PEEK`), and an
+  // outwards drag may have walked the window off the docked edge entirely.
+  refitDock(x, y)
   sendManualSize()
 })
 
@@ -752,10 +1076,18 @@ ipcMain.on('dcf:expanded', (_event, value) => {
   if (next === rendererExpanded) return
   rendererExpanded = next
   if (win === null || win.isDestroyed()) return
+  // Opening the panel while parked must bring the window back first: a click on
+  // the tab strip *is* "expand", and an off-screen panel is indistinguishable
+  // from the capsule having vanished. No slide here — the size changes in the
+  // same breath, and animating between two different rects drags the panel's
+  // corner across the screen. The snap below lands it flush and fully visible.
+  if (dock !== null) {
+    clearDockHideTimer()
+    dock.shown = true
+    sendDock()
+  }
   const [x, y] = win.getPosition()
   if (next) {
-    // Re-opening a panel the user sized keeps that size, so nothing snaps on
-    // expand; an auto panel is measured by the renderer in its next frame.
     if (manualPanel !== null) {
       const bounds = panelWindowBounds()
       applyWindowBounds({ x, y, width: bounds.width, height: bounds.height })
@@ -763,6 +1095,16 @@ ipcMain.on('dcf:expanded', (_event, value) => {
   } else {
     applyWindowBounds({ x, y, width: collapsed.width, height: collapsed.height })
   }
+  // The flush/hidden rects depend on the size, and a taller panel can push the
+  // parked window past the work-area bottom — both re-derived here.
+  resyncDock()
+  // Collapsing back to a tab must earn its keep by sliding away. Without this the
+  // only thing that arms a hide is the renderer's `mouseleave`, and shrinking the
+  // window out from under a still pointer generates no mouse message at all — the
+  // capsule would then sit flush against the edge forever. The timer's own checks
+  // defer it while the hand is still inside, so this cannot hide a panel the user
+  // is reading.
+  if (dock !== null && !next) scheduleDockHide(DOCK_HIDE_MS + 200)
   sendManualSize()
 })
 
@@ -778,6 +1120,9 @@ ipcMain.on('dcf:expanded', (_event, value) => {
 let dragOrigin = null
 ipcMain.on('dcf:drag-start', () => {
   if (win === null || win.isDestroyed()) return
+  // The pointer owns the rect for the whole gesture: no slide may fight it.
+  clearDockHideTimer()
+  stopDockSlide()
   const [x, y] = win.getPosition()
   let size = appliedBounds
   if (size === null) {
@@ -802,7 +1147,29 @@ ipcMain.on('dcf:drag-end', () => {
   dragOrigin = null
   if (win === null || win.isDestroyed()) return
   const [x, y] = win.getPosition()
+  // `savePosition` first: refitDock persists too, but only once the dock edge is
+  // known, and an off-screen drop must still land on a sane saved rect.
   savePosition(x, y)
+  refitDock(x, y)
+})
+
+// ── edge auto-hide: the renderer's hover report ─────────────────────────────
+// The window itself is the hit area (a slide leaves a `DOCK_PEEK` band of it on
+// screen), so `mouseenter`/`leave` on the document *is* "the pointer found the
+// tab". Hover is ignored outright while a move or resize is in flight: a fast
+// drag lets the cursor outrun `setBounds` for a frame, and answering that blip
+// with a summon would move the window out from under the pointer mid-gesture.
+// The gesture's own `*-end` handler decides the dock from where it actually
+// landed, so nothing is lost by dropping these.
+ipcMain.on('dcf:dock-hover', (_event, value) => {
+  dockHovered = value === true
+  if (dock === null || dragOrigin !== null || resizeOrigin !== null) return
+  if (dockHovered) {
+    clearDockHideTimer()
+    applyDock(true)
+    return
+  }
+  scheduleDockHide()
 })
 
 /**
