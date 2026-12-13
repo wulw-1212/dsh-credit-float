@@ -166,7 +166,12 @@ export function apply(ctx) {
       // the page shows "Problem: spawn UNKNOWN" forever: the retry path
       // below never even runs, because `apply()` is dead. Treat it exactly
       // like the async `error` event: warn, and re-resolve Electron later.
-      ctx.logger?.warn?.(`dsh-credit-float: 桌面胶囊 spawn 失败（同步）：${error?.message ?? error}`)
+      ctx.logger?.warn?.(
+        `dsh-credit-float: 桌面胶囊 spawn 失败（同步）：${error?.message ?? error}。` +
+          `electron.exe 存在却起不来，最常见的原因是 DSH 升级换了主程序哈希，` +
+          `而 $DSH_HOME/electron/electron.exe 还是旧副本，被 Windows 应用控制策略拦下。` +
+          `修复：powershell -File tools/install-electron-runtime.ps1 -Repair`,
+      )
       retryResolve()
       return
     }
@@ -196,9 +201,19 @@ export function apply(ctx) {
 
     proc.on('error', error => {
       ctx.logger?.warn?.(`dsh-credit-float: 桌面胶囊启动失败：${error.message}`)
-      // A spawn failure (ENOENT) emits `error` and never `exit`; clear the slot
-      // so the restart path re-resolves Electron from scratch.
-      if (proc.pid === undefined) onGone(`error=${String(error.code ?? error.message)}`)
+      // A spawn failure emits `error` and never `exit`. It must *not* burn the
+      // crash budget: `proc.pid === undefined` means the OS refused to start this
+      // binary at all — the same class of problem as the synchronous throw above
+      // (blocked by an application-control policy after a DSH upgrade, ENOENT,
+      // replaced mid-update). The restart cap exists for a helper that *does*
+      // start and then dies, which is a bug in this project's own code; refusing
+      // to launch is an environment condition that a repair can clear, so it gets
+      // the same patient retry as a missing binary.
+      if (proc.pid === undefined) {
+        if (child === proc) child = undefined
+        service.available = false
+        retryResolve()
+      }
     })
     proc.on('exit', code => onGone(`code=${String(code)}`))
 
